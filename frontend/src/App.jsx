@@ -2,6 +2,7 @@ import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import Navbar from './components/Navbar';
 import Footer from './components/Footer';
+import CineAIChat from './components/CineAIChat';
 import HomePage from './pages/HomePage';
 import MovieDetailsPage from './pages/MovieDetailsPage';
 import WatchlistPage from './pages/WatchlistPage';
@@ -26,6 +27,7 @@ const App = () => {
             </Routes>
           </div>
           <Footer />
+          <CineAIChat />
         </div>
       </BrowserRouter>
     </AuthProvider>
