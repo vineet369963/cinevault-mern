@@ -3,6 +3,12 @@ const Movie = require('../models/Movie');
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+const DEFAULT_MODEL_CANDIDATES = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-3.1-flash-lite',
+];
+
 const RECOMMENDATION_SCHEMA = {
   type: Type.OBJECT,
   properties: {
@@ -30,6 +36,43 @@ const extractResponseText = (response) => {
   return '';
 };
 
+const generateWithFallback = async (ai, userMessage, models) => {
+  let lastError = null;
+
+  for (const model of models) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: userMessage,
+        config: {
+          systemInstruction:
+            'You are CineAI, an expert, friendly movie recommendation assistant for CineVault. Suggest 4 well-known movies that best match the user mood, genre, or prompt. Keep your reply warm and concise (2-3 sentences), and return the 4 exact official movie titles in recommendedTitles.',
+          responseMimeType: 'application/json',
+          responseSchema: RECOMMENDATION_SCHEMA,
+          temperature: 0.7,
+        },
+      });
+      const rawText = extractResponseText(response);
+      return JSON.parse(rawText);
+    } catch (err) {
+      lastError = err;
+      const status = err?.status || err?.statusCode;
+      const errMsg = err?.message || '';
+      const isRetryableModelError =
+        status === 404 ||
+        status === 503 ||
+        /NOT_FOUND|UNAVAILABLE|high demand/i.test(errMsg);
+
+      if (!isRetryableModelError) {
+        throw err;
+      }
+      console.warn(`CineAI fallback from ${model} (${status || 'error'})`);
+    }
+  }
+
+  throw lastError;
+};
+
 // @desc    Get AI movie recommendations and match against MongoDB catalog
 // @route   POST /api/ai/recommend
 // @access  Public
@@ -49,28 +92,18 @@ const recommendMovies = async (req, res, next) => {
     }
 
     const ai = new GoogleGenAI({ apiKey });
-
-    const model = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
+    const customModel = process.env.GEMINI_MODEL?.trim();
+    const models = customModel
+      ? [customModel, ...DEFAULT_MODEL_CANDIDATES.filter((m) => m !== customModel)]
+      : DEFAULT_MODEL_CANDIDATES;
 
     let aiResult;
     try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: userMessage.trim(),
-        config: {
-          systemInstruction:
-            'You are CineAI, an expert, friendly movie recommendation assistant for CineVault. Suggest 4 well-known movies that best match the user mood, genre, or prompt. Keep your reply warm and concise (2-3 sentences), and return the 4 exact official movie titles in recommendedTitles.',
-          responseMimeType: 'application/json',
-          responseSchema: RECOMMENDATION_SCHEMA,
-          temperature: 0.7,
-        },
-      });
-
-      const rawText = extractResponseText(response);
-      aiResult = JSON.parse(rawText);
+      aiResult = await generateWithFallback(ai, userMessage.trim(), models);
     } catch (aiError) {
       const status = aiError?.status || aiError?.statusCode;
       const errMsg = aiError?.message || '';
+      console.error('CineAI error:', status, errMsg);
 
       if (
         status === 429 ||
@@ -94,6 +127,12 @@ const recommendMovies = async (req, res, next) => {
       if (aiError instanceof SyntaxError) {
         return res.status(502).json({
           message: 'CineAI returned an unexpected response format. Please try again.',
+        });
+      }
+
+      if (status === 503 || /UNAVAILABLE|high demand/i.test(errMsg)) {
+        return res.status(503).json({
+          message: 'CineAI is experiencing high demand right now. Please try again in a few seconds.',
         });
       }
 
@@ -136,12 +175,14 @@ const recommendMovies = async (req, res, next) => {
       });
 
       const seen = new Set();
-      movies = matchedDocs.filter((doc) => {
-        const idStr = String(doc._id);
-        if (seen.has(idStr)) return false;
-        seen.add(idStr);
-        return true;
-      }).slice(0, 6);
+      movies = matchedDocs
+        .filter((doc) => {
+          const idStr = String(doc._id);
+          if (seen.has(idStr)) return false;
+          seen.add(idStr);
+          return true;
+        })
+        .slice(0, 6);
     }
 
     return res.status(200).json({
